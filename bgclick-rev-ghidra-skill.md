@@ -1,319 +1,309 @@
 ---
 name: bgclick-rev-ghidra
-description: Reverse-engineer a macOS background-click implementation with Ghidra 12 instead of IDA, then reproduce the behaviour in Swift using public APIs plus dlsym for CGEventSetWindowLocation.
+description: Reverse-engineer a macOS GUI-automation app's background-click path (CGEvent.postToPid pattern) with Ghidra 12 and produce a 1:1 Swift reproduction. Use when the user points at a closed-source macOS app that clicks background windows without activating them, and wants to understand and reproduce the mechanism. Prerequisite — Ghidra 12 with a 64-bit OpenJDK 21; ask the user for their local Ghidra path if it is not configured.
 ---
 
-# Background-Click Reverse Engineering With Ghidra
+# Background-Click Reverse-Engineering Skill With Ghidra
 
-This is the Ghidra replacement workflow for `bgclick-rev-skill.md`.
+Audience: reverse engineers who have Ghidra instead of IDA + IDA MCP. This skill assumes Ghidra 12 Decompiler access and Mach-O tooling (`otool`, `nm`, `codesign`, `lldb`). Do not hard-code a local Ghidra path; ask the user for it or use `GHIDRA_HOME`.
 
-Use local Ghidra:
+## Ghidra setup
+
+Follow the official NSA Ghidra install flow: install a 64-bit OpenJDK 21, download the official Ghidra release zip, extract it, then run `ghidraRun`.
+
+Use environment variables rather than machine-specific paths:
 
 ```sh
-/Users/yongsheng/ZT/apps/ghidra_12.0.4_PUBLIC/ghidraRun
-/Users/yongsheng/ZT/apps/ghidra_12.0.4_PUBLIC/support/analyzeHeadless
+export GHIDRA_HOME=/absolute/path/to/ghidra_12.0.4_PUBLIC
+export GHIDRA_RUN="$GHIDRA_HOME/ghidraRun"
+export ANALYZE_HEADLESS="$GHIDRA_HOME/support/analyzeHeadless"
 ```
 
-IDA-specific assumptions from the original skill are replaced as follows:
+## What this skill produces
 
-| Original | Ghidra replacement |
+A research bundle at `<workspace>/research/` plus a working Swift reproduction module and a test target. Target deliverables:
+
+- `research/FINAL-REPORT.md` — 1:1 behaviour spec + diff vs the user's reproduction + code changes + VM test plan.
+- `research/findings/Q1..QN-*.md` — one file per open question.
+- `research/sub_<addr>-*.md` — one file per reverse-engineered function (rule: "every function you write you must save to `research/sub_xxx.md`").
+- `research/SHARED-CONTEXT.md` — briefing doc that every analyst/sub-agent reads before working.
+- `Sources/<Module>/BackgroundClicker.swift` — Swift reproduction using only public Apple APIs.
+- `EchoApp/main.swift` — 500×500 red window, tap counter, bundles as `EchoApp.app` for VM regression.
+- `impl-research.md` — empirical log of VM runs (windowNumber, screen point, window-local, result).
+
+## Invariant background facts (treat as ground truth, verify against target)
+
+The pattern these apps follow, stated in public-API terms:
+
+1. Posting mechanism is `CGEvent.postToPid(_ pid: pid_t)` via the Swift overlay. The Mach-O will not import `_CGEventPost` / `_CGEventPostToPid` symbols; resolution goes through a dyld-walking hash resolver (salted 64-bit hashes over `LC_SYMTAB`). Do not expect `nm -u` to show CGEvent imports.
+2. Event synthesis is `+[NSEvent mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:]` then `-[NSEvent CGEvent]` to extract the `CGEventRef`, then explicit field writes.
+3. Four explicit `CGEventSetIntegerValueField` writes, all public SDK constants:
+   - `3` = `kCGMouseEventButtonNumber` ← button index (0=left, 1=right, 2=other).
+   - `7` = `kCGMouseEventSubtype` ← constant `3` (non-standard; outside the public `kCGEventMouseSubtype*` enum).
+   - `91` = `kCGMouseEventWindowUnderMousePointer` ← real `CGWindowID` of the target window.
+   - `92` = `kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent` ← same `CGWindowID`.
+4. Location pipeline:
+   - public `CGEventSetLocation` with screen-space point;
+   - read back via `CGEvent.location` getter;
+   - apply `CGAffineTransform(translationX: -rect.origin.x, y: -rect.origin.y)` to get window-local;
+   - private setter `CGEventSetWindowLocation` (resolvable via `dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation")`) with the window-local point.
+5. Flags trick: `event.flags = kCGEventFlagMaskCommand` (`0x00100000`) when the target app is backgrounded. This is the `⌘` modifier bit used as a WindowServer filter bypass, not `kCGEventFlagMaskNonCoalesced` (`0x00000100`) — the two constants are commonly confused. The condition is `![NSRunningApplication runningApplicationWithProcessIdentifier:pid].isActive`.
+6. `CGWindowID` source: `CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)` filtered by `kCGWindowOwnerPID`, then read `kCGWindowNumber`. `CGWindowListCreateDescriptionFromArray` is used for validation.
+7. NSEvent.cgEvent auto-fills 12 fields: `0, 1, 2, 41, 43, 44, 50, 51, 55, 59, 102, 108`. Do not write these manually or you double-write.
+8. Activation state is not touched — no `activateIgnoringOtherApps:`, no `_AXUIElementSetAttributeValue(kAXFrontmostAttribute,...)`, no SLS/CGS private APIs on the click path. If you see activation selectors in the binary, they are on unrelated UI paths.
+9. "Two windows show active traffic lights simultaneously" is an AppKit side-effect of `postToPid`: the event runs the normal `sendEvent:` path, AppKit promotes the target `NSWindow` to key via `becomeKey` (if `canBecomeKey`), but the clicker's app stays frontmost. Target fires `NSWindowDidBecomeKeyNotification`; `NSApplicationDidBecomeActiveNotification` does not fire. `NSApp.isActive` stays `false` in the target.
+
+Use these as priors when auditing. Verify each one against the target binary before relying on it — the research workflow below does exactly that.
+
+## Ghidra replacements for IDA actions
+
+| IDA workflow item | Ghidra replacement |
 |---|---|
 | IDA Pro database | Ghidra project |
-| IDA MCP | Ghidra GUI, headless scripts, or manual CodeBrowser workflow |
+| IDA MCP | Ghidra GUI CodeBrowser, headless scripts, or manual workflow |
 | Hex-Rays decompile | Ghidra Decompiler window |
-| `xrefs_to` | Symbol Tree, References, or right-click `Show References To` |
+| `xrefs_to` | right-click `Show References To`, References window, or Symbol Tree references |
 | `imports_query` | Symbol Tree `Imports`, `nm -u`, `otool -Iv` |
+| `py_eval` helpers | Ghidra Script Manager scripts |
 | per-function `sub_<addr>.md` | manually export decompiler snippets and evidence to `research/sub_<addr>-<label>.md` |
 
-## Goal
+## Plan — execute these phases in order
 
-Produce:
+Treat each phase as a checkpoint. After each phase, write the artifacts listed before moving on. Use your task tracker to track phases. Spawn analysts/sub-agents for any independent audit task — they must read `SHARED-CONTEXT.md` first.
 
-- `research/SHARED-CONTEXT.md`
-- `research/findings/*.md`
-- `research/sub_<addr>-*.md`
-- `research/frame-map.md`
-- `research/FINAL-REPORT.md`
-- a Swift reproduction of background clicks on macOS.
+### Phase 0 — Workspace + target triage + Ghidra import (≈10 min)
 
-The target implementation pattern to verify is:
-
-1. Create an `NSEvent` mouse event.
-2. Convert it to `CGEvent`.
-3. Set CGEvent integer fields `3`, `7`, `91`, `92`.
-4. Set screen location with `CGEventSetLocation`.
-5. Convert screen point to window-local point and call private `CGEventSetWindowLocation` via `dlsym`.
-6. If target app is backgrounded, set `CGEventFlags.maskCommand`.
-7. Post with `CGEvent.postToPid(pid)`.
-
-## Phase 0 - Triage
-
-Find the app executable:
+1. `ls -la` the target `.app`; locate main executable and any nested `SharedSupport/*.app`. Record Mach-O paths for both service (host) and client (CLI).
+2. `codesign -d --entitlements - <exe>` and `nm -u <exe> | rg '_CGEvent|_AXUIElement|_CGWindowList|_dlsym|_dlopen'` for each binary.
+3. Import both Mach-Os into a Ghidra project. Run default analysis and open CodeBrowser + Decompiler. For headless import:
 
 ```sh
-APP=/path/to/Target.app
-/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist"
-file "$APP/Contents/MacOS/"*
-codesign -d --entitlements - "$APP/Contents/MacOS/<exe>"
-nm -u "$APP/Contents/MacOS/<exe>" | rg '_CGEvent|_AXUIElement|_CGWindowList|_dlsym|_dlopen|_objc_msgSend'
-otool -Iv "$APP/Contents/MacOS/<exe>" | rg 'CGEvent|NSEvent|CGWindow|AXUIElement|dlsym|dyld'
-strings -a "$APP/Contents/MacOS/<exe>" | rg -i 'Dispatch click|mouseEventWithType|CGEvent|WindowLocation|postToPid|CGWindow|AXUI'
-```
-
-Record:
-
-- executable path
-- architecture
-- bundle ID
-- entitlements
-- imported symbols
-- relevant strings
-
-Write `research/SHARED-CONTEXT.md`.
-
-## Phase 1 - Import Into Ghidra
-
-GUI path:
-
-1. Run `ghidraRun`.
-2. Create a non-shared project.
-3. Import the Mach-O executable.
-4. Let analysis run with default analyzers enabled.
-5. Open CodeBrowser.
-6. Open `Window -> Decompiler`.
-
-Headless import:
-
-```sh
-GHIDRA=/Users/yongsheng/ZT/apps/ghidra_12.0.4_PUBLIC
 mkdir -p ghidra-project
-"$GHIDRA/support/analyzeHeadless" "$PWD/ghidra-project" bgclick \
+"$ANALYZE_HEADLESS" "$PWD/ghidra-project" TargetRev \
   -import "$APP/Contents/MacOS/<exe>" \
   -overwrite
 ```
 
-## Phase 2 - Find The Click Path
+4. Write `research/SHARED-CONTEXT.md` with:
+   - binary paths, architectures, signing status;
+   - bundle IDs;
+   - Ghidra project path and program/import mapping;
+   - global rule: "every function you decompile, save as `research/sub_<addr>-<label>.md`";
+   - "no-negation" writing rule if the user is on `CLAUDE.md` with that rule;
+   - the 9 invariant facts above as "priors to verify".
 
-In Ghidra, search in this order:
+### Phase 1 — CG/AX call-site audit on service binary (≈20 min, parallelisable)
 
-1. `Search -> For Strings...`
-2. Search for known log strings, especially:
+Spawn one analyst/sub-agent to run, against the service Ghidra program:
 
-```text
-Dispatch click
-mouseEventWithType
-CGEventSetWindowLocation
-postToPid
-CGWindowListCopyWindowInfo
+```
+audit(func-level): trace UPWARD from
+  _CGWindowListCopyWindowInfo, _CGWindowListCreateDescriptionFromArray,
+  _kCGWindowOwnerPID, _AXUIElementPerformAction, _AXUIElementSetAttributeValue,
+  _AXUIElementCopyElementAtPosition, _CGPreflightScreenCaptureAccess,
+  _CGRequestScreenCaptureAccess, SCScreenshotManager.
+
+For each hit:
+  - function addr + current name
+  - role: window-enum | pid-match | AX-lookup | click-dispatch | screencap | filter
+  - key callers/callees (≤ 5 each)
+  - whether it appears on the click path (keyword: "Dispatch click to element %ld.")
+
+Group by subsystem. Identify the one function that logs "Dispatch click to element %ld." — that is dispatchClick.
+Final output saved as research/findings/phase1-call-site-map.md.
 ```
 
-3. For each hit, use `Show References To`.
-4. Follow callers until you reach the dispatch function.
-5. Save evidence to `research/findings/phase1-call-site-map.md`.
+Expected finding: 2–3 `dispatchClick` variants converge into a single 896-byte Swift async task frame allocator. Record its address as `SYNTH_ENTRY`.
 
-If imports are missing because the binary uses a dyld hash resolver, search for:
+### Phase 2 — Async continuation chain (≈20 min)
 
-```text
-_dyld_image_count
-_dyld_get_image_header
-_dyld_get_image_name
-LC_SYMTAB
-__LINKEDIT
+From `SYNTH_ENTRY`, walk the Swift async chain. Pattern you will see:
+
+```
+dispatchClick → allocator(896) → [6–7 continuation hops] → synthesizer
 ```
 
-The real CGEvent APIs may be resolved dynamically, so absence from `nm -u` is not proof of absence.
+Each hop reads/writes into the 896-byte frame. The synthesizer is a ≈400-line decompiler function containing the `+[NSEvent mouseEventWithType:...]` call and a loop over `clickCount`.
 
-## Phase 3 - Map The Synthesizer
+For each hop function, write `research/sub_<addr>-<label>.md` with:
 
-In the likely synthesizer function, verify calls equivalent to:
+- Ghidra Decompiler listing (trimmed to ≤60 lines around the writes).
+- Field-offset table: what the function writes into the frame.
+- One-line Swift equivalent.
 
-- `+[NSEvent mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:]`
-- `-[NSEvent CGEvent]`
+Merge all hop writes into a single **task-frame map** (`research/frame-map.md`) with every offset you observe written (at minimum: `buttonIndex`, `clickCount`, `flipY`, window rect origin/size, screen-space x/y, `isActive` byte).
+
+### Phase 3 — dyld-hash resolver + CGEvent overlay setters (≈30 min, parallelisable)
+
+The synthesizer calls several wrapper functions of the shape:
+
+```c
+sub_X() {
+  if (qword_once != -1) swift_once(&qword_once, resolver_Y);
+  return off_resolved_fnptr();
+}
+```
+
+and each `resolver_Y` calls `sub_Z(&image_str_table, HASH1, HASH2, HASH3)` where `sub_Z` is a ≈440-line dyld walker (`_dyld_image_count` / `_dyld_get_image_header` / `_dyld_get_image_name`, walks `LC_SEGMENT_64` cmd=25 for `__TEXT`/`__LINKEDIT`, walks `LC_SYMTAB` cmd=2 over `nlist_64`).
+
+Spawn one analyst/sub-agent per wrapper (up to 7) in parallel. Each analyst/sub-agent:
+
+1. Decompile the wrapper.
+2. Record the magic hash(es) and the image-hash table (`off_<addr>`).
+3. Cross-check with `dlsym` on a live macOS of similar version to identify the resolved symbol.
+4. Write `research/sub_<addr>-<symbolname>.md` with the verified mapping.
+
+Expected resolver outputs (these are your priors, verify per-binary):
+
 - `CGEventSetIntegerValueField`
-- `CGEventSetLocation`
+- `CGEventSetLocation` (public)
+- `CGEventSetWindowLocation` (private — often lives only on recent macOS)
 - `CGEventGetLocation`
 - `CGEventSetFlags`
 - `CGEventSetTimestamp`
 - `CGEventPostToPid`
 
-For Swift async code, Ghidra often shows a chain of small continuation functions and one larger function. Build `research/frame-map.md` by recording frame offsets written by each continuation.
+Mark any wrapper whose symbol you cannot confirm as an open question.
 
-Every decompiled function you rely on must get one evidence file:
+### Phase 4 — CGEvent field map (≈15 min)
 
-```text
-research/sub_<addr>-<label>.md
+From the synthesizer, extract every `setIntegerValueField(field_id, value_expr)` call at ARM64 addresses. Cross-reference against public `CoreGraphics/CGEventTypes.h`. Build `research/findings/cgevent-fields.md` with a table:
+
+| Field | SDK constant | Source expression | Who writes it (explicit vs NSEvent.cgEvent) |
+
+Expected: 4 explicit writes (see invariants #3), 12 auto-filled by `NSEvent.cgEvent`. Anything outside these is new and an open question.
+
+### Phase 5 — Open-question hunt (parallel analysts/sub-agents)
+
+For every ambiguity from Phases 2–4, open an entry in `research/open-questions.md` (Q1, Q2, …). Typical list:
+
+- Q1 — write site of `ctx[<offset>] = CGWindowID` (which continuation hop does it?)
+- Q2 — confirm `sub_XXXX = CGEventSetWindowLocation`
+- Q3–Q6 — each `setIntegerValueField` call's exact field + value + address
+- Q4 — flags immediate (`0x100000` vs `0x100` confusion) + the `CSEL` condition
+- Q5 — location pipeline order and which ctx offsets are screen vs window-local
+- Q7 — window activation / traffic-light behaviour audit (search for activation selectors; expected answer: zero hits on click path)
+
+Spawn one analyst/sub-agent per open question. Each analyst/sub-agent:
+
+1. Reads `SHARED-CONTEXT.md` and the relevant Phase 2–4 docs.
+2. Uses Ghidra CodeBrowser/Decompiler, References, Symbol Tree, and scripts where helpful.
+3. Writes `research/findings/Q<N>-<slug>.md` with: verdict in the first line, evidence addresses + decompiler excerpts, implication for the reproduction.
+
+Wait for all to complete before Phase 6.
+
+### Phase 6 — Swift reproduction (≈30 min)
+
+Write `Sources/<Module>/BackgroundClicker.swift` using only public Apple APIs + one `dlsym` for `CGEventSetWindowLocation`. Use the template in the Reference section below as starting point — edit only the values you verified.
+
+Key naming rules:
+
+- Call the flag `backgroundDispatchFlag`, assigned `CGEventFlags.maskCommand`. Never call it "nonCoalesced" — `kCGEventFlagMaskNonCoalesced` is `0x100` and is not what the target uses.
+- `nextSyntheticEventNumber()` uses a process-global atomic counter or `systemUptime * 1e6 & 0x7fff_ffff`. Either works; the target uses a global counter, your reproduction can use either.
+- `CGEvent.timestamp` expects nanoseconds. If the target assigns raw `systemUptime` seconds as `UInt64` without `* 1e9`, note it as a deviation — AppKit tolerates either because `NSEvent.cgEvent` overwrites timestamp on construction.
+
+### Phase 7 — VM test harness + empirical log (≈20 min)
+
+Create `EchoApp/main.swift` with the SwiftUI counter view (500×500, `.onTapGesture { count += 1 }`, `.windowStyle(.hiddenTitleBar)`, `.windowResizability(.contentSize)`). Template in Reference below.
+
+Package as `EchoApp.app` with bundle id `com.demo.EchoApp`, adhoc-signed. Run in VM (TCC granted, target in background).
+
+For each run, append to `impl-research.md`:
+
+```
+run <n>  windowNumber=<id> screen=(x,y) windowLocal=(x,y) isActive=<bool> result=<pass|fail>
 ```
 
-Each file should contain:
+Pass criteria: target window's counter increments, clicker app stays frontmost, target's `NSApp.isActive` stays `false`, target fires `NSWindowDidBecomeKey` only.
 
-- one-line verdict
-- function address
-- callers and callees
-- trimmed decompiler excerpt
-- Swift-level interpretation
+### Phase 8 — FINAL-REPORT
 
-## Phase 4 - Verify CGEvent Fields
+Write `research/FINAL-REPORT.md` with sections:
 
-Look for explicit integer field writes:
+1. 1:1 behaviour spec of the target's click path.
+2. Evidence table (each claim → verifying finding).
+3. Reproduction diff — per dimension, mark `等价 / 需修正 / 存疑`.
+4. Code changes list (ordered by priority).
+5. VM regression test plan with specific EchoApp scenarios.
+6. Unresolved low-priority questions.
+7. Decision matrix — what to ship now, what to defer.
 
-| Field | Meaning | Expected value |
-|---:|---|---|
-| 3 | `kCGMouseEventButtonNumber` | button index |
-| 7 | `kCGMouseEventSubtype` | `3` |
-| 91 | `kCGMouseEventWindowUnderMousePointer` | `CGWindowID` |
-| 92 | `kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent` | same `CGWindowID` |
+## Analyst/sub-agent discipline
 
-Write `research/findings/cgevent-fields.md`.
+- Every analyst/sub-agent reads `research/SHARED-CONTEXT.md` as its first action.
+- Every analyst/sub-agent owns exactly one question or one function.
+- Every analyst/sub-agent writes exactly one file named `research/findings/<slug>.md` or `research/sub_<addr>-<label>.md`.
+- First line of every output file: one-sentence verdict. Evidence follows.
+- Analysts/sub-agents do not modify source code. They only write research docs.
 
-## Phase 5 - Verify Location Pipeline
+## Known failure modes
 
-Expected order:
+- Claiming `0x100000` is `NonCoalesced`. It is `Command`.
+- Concluding `ctx[<offset>] = 0` because you did not find the write site. The write site is in a continuation hop you did not inspect. When empirical VM runs show `windowNumber != 0`, retract immediately.
+- Misidentifying a Swift `Array.append(contentsOf:)` specialization as the event poster. The real poster is `CGEvent.postToPid`, resolved via `dlsym`.
+- Focusing on codesign/TCC fixes. Stay on the binary audit; TCC is a VM-host concern.
 
-1. screen-space point
-2. `CGEventSetLocation(event, screenPoint)`
-3. `CGEventGetLocation(event)` or Swift `event.location`
-4. subtract target window rect origin
-5. `CGEventSetWindowLocation(event, windowLocalPoint)`
+## Reference — CGEvent field map (public SDK)
 
-`CGEventSetWindowLocation` is private and should be called through a dynamically resolved function pointer.
+| Field | Constant | Filled by |
+|------:|----------|-----------|
+| 0 | `kCGMouseEventNumber` | `NSEvent.cgEvent` |
+| 1 | `kCGMouseEventClickState` | `NSEvent.cgEvent` |
+| 2 | `kCGMouseEventPressure` | `NSEvent.cgEvent` |
+| 3 | `kCGMouseEventButtonNumber` | explicit |
+| 7 | `kCGMouseEventSubtype` | explicit, value `3` |
+| 41 | `kCGEventSourceUnixProcessID` | `NSEvent.cgEvent` |
+| 43 | `kCGEventSourceUserID` | `NSEvent.cgEvent` |
+| 44 | `kCGEventSourceGroupID` | `NSEvent.cgEvent` |
+| 50 | (private) | `NSEvent.cgEvent` (constant `248`) |
+| 51 | (private, windowNumber) | `NSEvent.cgEvent` |
+| 55 | (private, event-type rawValue) | `NSEvent.cgEvent` |
+| 59 | flags mirror | `NSEvent.cgEvent` |
+| 91 | `kCGMouseEventWindowUnderMousePointer` | explicit, = CGWindowID |
+| 92 | `kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent` | explicit, = CGWindowID |
+| 102 | (private, constant `63`) | `NSEvent.cgEvent` |
+| 108 | (private, button bitmap) | `NSEvent.cgEvent` |
 
-## Phase 6 - Verify Background Flag
-
-Expected logic:
+## Reference — EchoApp test target
 
 ```swift
-if !NSRunningApplication(processIdentifier: pid).isActive {
-    event.flags = .maskCommand
-}
-```
+import SwiftUI
 
-Important constant:
-
-```text
-CGEventFlags.maskCommand = 0x00100000
-```
-
-Do not confuse it with `kCGEventFlagMaskNonCoalesced = 0x00000100`.
-
-## Phase 7 - Swift Reproduction
-
-Minimal implementation shape:
-
-```swift
-import AppKit
-import CoreGraphics
-
-typealias CGEventSetWindowLocationFn = @convention(c) (CGEvent, CGPoint) -> Void
-
-let mouseEventSubtypeField = CGEventField(rawValue: 7)!
-let windowUnderMousePointerField = CGEventField(rawValue: 91)!
-let windowCanHandleEventField = CGEventField(rawValue: 92)!
-
-func cgEventSetWindowLocation() -> CGEventSetWindowLocationFn? {
-    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation") else {
-        return nil
-    }
-    return unsafeBitCast(sym, to: CGEventSetWindowLocationFn.self)
-}
-
-func firstWindowID(for pid: pid_t) -> CGWindowID? {
-    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
-        return nil
-    }
-    return list.first { info in
-        (info[kCGWindowOwnerPID as String] as? pid_t) == pid
-    }.flatMap { info in
-        info[kCGWindowNumber as String] as? CGWindowID
+struct EchoApp: App {
+    @State var count = 0
+    var body: some Scene {
+        WindowGroup {
+            ZStack {
+                Color.red
+                Text("\(count)")
+                    .foregroundStyle(.white)
+                    .font(.largeTitle)
+                    .contentTransition(.numericText())
+            }
+            .onTapGesture { count += 1 }
+            .animation(.spring, value: count)
+            .ignoresSafeArea()
+            .frame(width: 500, height: 500, alignment: .center)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
     }
 }
-
-func postBackgroundClick(pid: pid_t, windowID: CGWindowID, windowFrame: CGRect, screenPoint: CGPoint, clickCount: Int = 1) {
-    guard let nsEvent = NSEvent.mouseEvent(
-        with: .leftMouseDown,
-        location: screenPoint,
-        modifierFlags: [],
-        timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: Int(windowID),
-        context: nil,
-        eventNumber: 0,
-        clickCount: clickCount,
-        pressure: 1.0
-    ), let down = nsEvent.cgEvent else {
-        return
-    }
-
-    let setWindowLocation = cgEventSetWindowLocation()
-    let windowLocal = CGPoint(x: screenPoint.x - windowFrame.origin.x, y: screenPoint.y - windowFrame.origin.y)
-
-    down.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-    down.setIntegerValueField(mouseEventSubtypeField, value: 3)
-    down.setIntegerValueField(windowUnderMousePointerField, value: Int64(windowID))
-    down.setIntegerValueField(windowCanHandleEventField, value: Int64(windowID))
-    down.location = screenPoint
-    setWindowLocation?(down, windowLocal)
-
-    if NSRunningApplication(processIdentifier: pid)?.isActive == false {
-        down.flags = .maskCommand
-    }
-
-    down.postToPid(pid)
-
-    guard let upEvent = NSEvent.mouseEvent(
-        with: .leftMouseUp,
-        location: screenPoint,
-        modifierFlags: [],
-        timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: Int(windowID),
-        context: nil,
-        eventNumber: 0,
-        clickCount: clickCount,
-        pressure: 0.0
-    ), let up = upEvent.cgEvent else {
-        return
-    }
-
-    up.setIntegerValueField(.mouseEventButtonNumber, value: 0)
-    up.setIntegerValueField(mouseEventSubtypeField, value: 3)
-    up.setIntegerValueField(windowUnderMousePointerField, value: Int64(windowID))
-    up.setIntegerValueField(windowCanHandleEventField, value: Int64(windowID))
-    up.location = screenPoint
-    setWindowLocation?(up, windowLocal)
-    if NSRunningApplication(processIdentifier: pid)?.isActive == false {
-        up.flags = .maskCommand
-    }
-    up.postToPid(pid)
-}
+EchoApp.main()
 ```
 
-Notes:
+Package: `xcrun swiftc main.swift -o EchoApp && mkdir -p EchoApp.app/Contents/MacOS && cp EchoApp EchoApp.app/Contents/MacOS/ && codesign --force --sign - EchoApp.app`. Set `CFBundleIdentifier = com.demo.EchoApp` in `Contents/Info.plist`.
 
-- This uses public APIs except `CGEventSetWindowLocation`, which is private and dynamically resolved.
-- The process needs Accessibility permission for reliable event posting.
-- Screen Recording permission may be needed only if your discovery path uses window screenshots or some window-list metadata on newer macOS.
-- App Sandbox is not appropriate for this reproduction.
+## Kickoff prompt (paste to Claude to start)
 
-## Phase 8 - Runtime Test
-
-Build a simple target app with a 500x500 red window and a tap counter. Keep the target app in the background and run the clicker.
-
-Record each run in `impl-research.md`:
-
-```text
-run <n> windowNumber=<id> screen=(x,y) windowLocal=(x,y) isActive=<bool> result=<pass|fail>
+```
+Use the bgclick-rev-ghidra skill.
+Target app: <absolute path to .app>
+Workspace: <absolute path to workspace>
+Ghidra path: <absolute path to ghidraRun or GHIDRA_HOME>
+Execute Phase 0 now; pause for my review before each subsequent phase unless I say "go all the way".
 ```
 
-Pass criteria:
+## Legal & licensing
 
-- target counter increments
-- clicker remains frontmost
-- target `NSApp.isActive` remains false
-- target may receive `NSWindowDidBecomeKeyNotification`
-
-## Limits Of Ghidra For This Task
-
-Ghidra is enough to replace IDA for this research, but expect these differences:
-
-- Swift async state machines are harder to read than in a tuned IDA workflow.
-- Objective-C selector calls may require more manual xref work.
-- Dynamic dyld hash resolvers require manual recognition unless you script them.
-- Function names and types will need cleanup before the decompiler output becomes readable.
+This skill contains no addresses, bytes, or decompiled code from any specific closed-source binary. It describes a methodology plus public Apple SDK constants. The Swift reproduction uses only documented AppKit / CoreGraphics APIs and one `dlsym` on a documented private symbol (`CGEventSetWindowLocation`). Fair-use reverse engineering for interoperability of your own software is the intended scope. Users of this skill are responsible for licenses of any target they analyse.
